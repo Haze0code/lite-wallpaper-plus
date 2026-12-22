@@ -220,9 +220,18 @@ struct BindingControl {
 unsafe impl Send for BindingControl {}
 unsafe impl Sync for BindingControl {}
 
+use crate::scene::{SceneEffect, SCENE_FPS};
+
 #[derive(Clone)]
 enum SamplePayload {
     Media(IMFSample),
+    Scene {
+        pixels: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+        effect: Arc<SceneEffect>,
+        time: f64,
+    },
     Bgra {
         pixels: Arc<Vec<u8>>,
         width: u32,
@@ -424,6 +433,11 @@ impl Drop for Reader {
 
 enum DomainMedia {
     Video,
+    Scene {
+        pixels: Arc<Vec<u8>>,
+        effect: Arc<SceneEffect>,
+        pts_cursor: i64,
+    },
     Gif {
         frames: Vec<Arc<Vec<u8>>>,
         delays_100ns: Vec<i64>,
@@ -1756,7 +1770,10 @@ impl MediaOwner {
                     break;
                 }
             }
-            self.request_reads();
+            if self.request_reads() {
+                // One immediate pass arms the deadline of the new frame.
+                expiry_deadline = now_ticks();
+            }
             let domain_count = self.domains.len();
             for index in 0..domain_count {
                 self.begin_empty(index);
@@ -2241,16 +2258,25 @@ impl MediaOwner {
                     (Arc::new(still.pixels), still.width, still.height)
                 }
             };
-            producer.media = DomainMedia::Image {
-                pixels: Some(pixels),
-                width,
-                height,
-                sent: false,
+            let effect = crate::scene::load(std::path::Path::new(&asset.path))?;
+            let fps = if effect.is_some() { SCENE_FPS } else { 1 };
+            producer.media = match effect {
+                Some(effect) => DomainMedia::Scene {
+                    pixels,
+                    effect,
+                    pts_cursor: 0,
+                },
+                None => DomainMedia::Image {
+                    pixels: Some(pixels),
+                    width,
+                    height,
+                    sent: false,
+                },
             };
             let mut fmt = VideoFormat {
                 width,
                 height,
-                rate: 1,
+                rate: fps,
                 denominator: 1,
                 is_bgra: true,
                 source: windows::Win32::Foundation::RECT {
@@ -3006,7 +3032,7 @@ impl MediaOwner {
             };
             producer.generations = self.domains[old_domain_idx].producer.generations;
             build_asset.kind = match producer.media {
-                DomainMedia::Image { .. } => "image".into(),
+                DomainMedia::Image { .. } | DomainMedia::Scene { .. } => "image".into(),
                 DomainMedia::Gif { .. } => "gif".into(),
                 DomainMedia::Video => "video".into(),
             };
@@ -3069,6 +3095,16 @@ impl MediaOwner {
                                     old_fmt.width,
                                     old_fmt.height,
                                 );
+                            }
+                            SamplePayload::Scene {
+                                ref pixels,
+                                width,
+                                height,
+                                ref effect,
+                                time,
+                            } => {
+                                let _ = native
+                                    .render_scene(effect, pixels, width, height, time, presents);
                             }
                             SamplePayload::Bgra {
                                 ref pixels,
@@ -3365,6 +3401,13 @@ impl MediaOwner {
                         SamplePayload::Media(sample) => {
                             native.render_sample(sample, presents, is_bgra, is_sw_nv12, fmt_w, fmt_h)
                         }
+                        SamplePayload::Scene {
+                            pixels,
+                            width,
+                            height,
+                            effect,
+                            time,
+                        } => native.render_scene(effect, pixels, *width, *height, *time, presents),
                         SamplePayload::Bgra {
                             pixels,
                             width,
@@ -4000,6 +4043,13 @@ impl MediaOwner {
                     SamplePayload::Media(sample) => {
                         native.render_sample(sample, presents, is_bgra, is_sw_nv12, fmt_w, fmt_h)
                     }
+                    SamplePayload::Scene {
+                        pixels,
+                        width,
+                        height,
+                        effect,
+                        time,
+                    } => native.render_scene(effect, pixels, *width, *height, *time, presents),
                     SamplePayload::Bgra {
                         pixels,
                         width,
@@ -4638,7 +4688,10 @@ impl MediaOwner {
         }
     }
 
-    fn request_reads(&mut self) {
+    /// Returns true when a frame was published synchronously (GIF, scene): no
+    /// callback will signal it, so the owner must schedule it before sleeping.
+    fn request_reads(&mut self) -> bool {
+        let mut published = false;
         for index in 0..self.domains.len() {
             if self.domains[index].retiring {
                 continue;
@@ -4884,6 +4937,7 @@ impl MediaOwner {
                                             domain.producer.timeline.deadline(pts, now_ticks())
                                         {
                                             if let Some(f) = domain.fanout.as_mut() {
+                                                published = true;
                                                 let _ = f.publish(
                                                     token,
                                                     SamplePayload::Bgra {
@@ -4901,6 +4955,44 @@ impl MediaOwner {
                                                 .decoded
                                                 .fetch_add(1, Ordering::Relaxed);
                                         }
+                                    }
+                                }
+                            }
+                            DomainMedia::Scene {
+                                pixels,
+                                effect,
+                                pts_cursor,
+                            } => {
+                                let delay = 10_000_000 / i64::from(SCENE_FPS);
+                                let pts = *pts_cursor;
+                                *pts_cursor = pts.saturating_add(delay);
+                                let fanout_ok =
+                                    domain.fanout.as_mut().is_some_and(|f| f.callback(token));
+                                if fanout_ok && domain.producer.timeline.observe(pts, delay).is_ok()
+                                {
+                                    if let Ok(due) =
+                                        domain.producer.timeline.deadline(pts, now_ticks())
+                                    {
+                                        if let Some(f) = domain.fanout.as_mut() {
+                                            published = true;
+                                            let _ = f.publish(
+                                                token,
+                                                SamplePayload::Scene {
+                                                    pixels: pixels.clone(),
+                                                    width: fmt_w,
+                                                    height: fmt_h,
+                                                    effect: effect.clone(),
+                                                    time: pts as f64 / 10_000_000.0,
+                                                },
+                                                pts,
+                                                delay,
+                                                due,
+                                            );
+                                        }
+                                        self.shared
+                                            .counters
+                                            .decoded
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -4962,6 +5054,7 @@ impl MediaOwner {
                 }
             }
         }
+        published
     }
 
     fn update_info(&mut self) {

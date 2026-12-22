@@ -549,7 +549,7 @@ impl App {
                 });
             }
             ID_FILTER_RESET => {
-                self.config.settings.visual.values = [0; 5];
+                self.config.settings.visual.values = [0; 6];
                 self.model.settings = self.config.settings.clone();
                 self.push_settings_if_running();
             }

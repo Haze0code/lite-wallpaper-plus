@@ -116,7 +116,8 @@ const VISUAL_CONTRAST: i32 = 131;
 const VISUAL_SATURATION: i32 = 132;
 const VISUAL_HUE: i32 = 133;
 const VISUAL_SHARPNESS: i32 = 134;
-const VISUAL_RESET: i32 = 135;
+const VISUAL_EFFECT: i32 = 135;
+const VISUAL_RESET: i32 = 136;
 const SEARCH_BOX: i32 = 140;
 const SORT_COMBO: i32 = 141;
 const FAVORITE_BUTTON: i32 = 142;
@@ -1184,11 +1185,13 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Label, "0", 227),
         (Kind::Label, "0", 228),
         (Kind::Label, "0", 229),
+        (Kind::Label, "0", 230),
         (Kind::Slider, "", VISUAL_BRIGHTNESS),
         (Kind::Slider, "", VISUAL_CONTRAST),
         (Kind::Slider, "", VISUAL_SATURATION),
         (Kind::Slider, "", VISUAL_HUE),
         (Kind::Slider, "", VISUAL_SHARPNESS),
+        (Kind::Slider, "", VISUAL_EFFECT),
         (Kind::Button, "Reset picture", VISUAL_RESET),
         (Kind::Button, "All", FILTER_ALL),
         (Kind::Button, "Favorites", FILTER_FAVORITES),
@@ -1438,10 +1441,10 @@ impl App {
             widget.high = 100;
             widget.value = audio_volume;
         }
-        for index in 0..5 {
+        for index in 0..6 {
             if let Some(widget) = self.control_mut(VISUAL_BRIGHTNESS + index) {
                 widget.low = if index == 4 { 0 } else { -100 };
-                widget.high = 100;
+                widget.high = if index == 5 { 200 } else { 100 };
             }
         }
         if let Some(widget) = self.control_mut(PLAYLIST_INTERVAL) {
@@ -3181,7 +3184,7 @@ impl App {
     fn set_controls(&mut self) {
         self.sync_preset();
         let visuals = self.settings.visual.values;
-        for index in 0..5 {
+        for index in 0..6 {
             if let Some(widget) = self.control_mut(VISUAL_BRIGHTNESS + index) {
                 widget.value = visuals[index as usize];
             }
@@ -3693,7 +3696,7 @@ impl App {
         if let Some(widget) = self.control(AUDIO_VOLUME) {
             self.settings.audio.volume = widget.value.clamp(0, 100);
         }
-        for index in 0..5 {
+        for index in 0..6 {
             if let Some(widget) = self.control(VISUAL_BRIGHTNESS + index) {
                 self.settings.visual.values[index as usize] = widget.value;
             }
@@ -5503,7 +5506,7 @@ impl App {
     fn activate(&mut self, id: i32, notification: u32) {
         if id == SPEED_SLIDER
             || id == AUDIO_VOLUME
-            || (VISUAL_BRIGHTNESS..=VISUAL_SHARPNESS).contains(&id)
+            || (VISUAL_BRIGHTNESS..=VISUAL_EFFECT).contains(&id)
         {
             self.read_controls(false);
             self.set_controls();
@@ -5573,7 +5576,7 @@ impl App {
             return;
         }
         if id == VISUAL_RESET {
-            self.settings.visual.values = [0; 5];
+            self.settings.visual.values = [0; 6];
             self.set_controls();
             self.live_settings();
             return;
@@ -10177,6 +10180,7 @@ mod wiring_tests {
             VISUAL_SATURATION,
             VISUAL_HUE,
             VISUAL_SHARPNESS,
+            VISUAL_EFFECT,
             SLD_TB_OPACITY,
             SLD_TB_RADIUS,
             SLD_SM_OPACITY,

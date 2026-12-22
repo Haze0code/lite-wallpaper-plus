@@ -5,6 +5,7 @@ pub mod audio;
 pub mod capability;
 pub mod d3d;
 pub mod preloader;
+pub mod scene;
 pub mod session;
 
 pub use d3d::{configure_reader, AdapterDomain, VideoFormat, VideoPresenter};

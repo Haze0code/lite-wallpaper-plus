@@ -4,13 +4,16 @@ use crate::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VisualSettings {
-    /// brightness, contrast, saturation, hue, sharpness
-    pub values: [i32; 5],
+    /// brightness, contrast, saturation, hue, sharpness, scene effect.
+    /// The last one is the strength of an animated scene, relative to the
+    /// original: -100 stops the motion, 0 keeps it, 200 triples it.
+    pub values: [i32; 6],
 }
 
 impl VisualSettings {
+    /// True when no picture adjustment applies (the scene effect is not one).
     pub fn neutral(&self) -> bool {
-        self.values == [0; 5]
+        self.values[..5] == [0; 5]
     }
 }
 
@@ -406,7 +409,14 @@ impl PlaybackSettings {
             .set("speed", f64::from(self.rate_milli) / 1000.0)
             .set("fps_cap", f64::from(self.fps_cap));
         let mut visual = Json::object();
-        const NAMES: [&str; 5] = ["brightness", "contrast", "saturation", "hue", "sharpness"];
+        const NAMES: [&str; 6] = [
+            "brightness",
+            "contrast",
+            "saturation",
+            "hue",
+            "sharpness",
+            "effect",
+        ];
         for (index, name) in NAMES.iter().enumerate() {
             visual.set(*name, self.visual.values[index]);
         }
@@ -500,10 +510,25 @@ impl PlaybackSettings {
         if let Some(visual) = value.get("visual") {
             keys(
                 visual,
-                &["brightness", "contrast", "saturation", "hue", "sharpness"],
+                &[
+                    "brightness",
+                    "contrast",
+                    "saturation",
+                    "hue",
+                    "sharpness",
+                    "effect",
+                ],
             )?;
-            const NAMES: [&str; 5] = ["brightness", "contrast", "saturation", "hue", "sharpness"];
-            const MINIMUMS: [i32; 5] = [-100, -100, -100, -100, 0];
+            const NAMES: [&str; 6] = [
+                "brightness",
+                "contrast",
+                "saturation",
+                "hue",
+                "sharpness",
+                "effect",
+            ];
+            const MINIMUMS: [i32; 6] = [-100, -100, -100, -100, 0, -100];
+            const MAXIMUMS: [i32; 6] = [100, 100, 100, 100, 100, 200];
             for (index, name) in NAMES.iter().enumerate() {
                 if let Some(number) = visual.get(name) {
                     let x = number
@@ -511,7 +536,7 @@ impl PlaybackSettings {
                         .ok_or_else(|| crate::Error::new("invalid visual setting"))?;
                     if !x.is_finite()
                         || x < f64::from(MINIMUMS[index])
-                        || x > 100.0
+                        || x > f64::from(MAXIMUMS[index])
                         || x != x.round()
                     {
                         return Err(crate::Error::new("invalid visual setting"));

@@ -66,7 +66,7 @@ fn playback_settings_validation_and_round_trip() {
     assert_eq!(preserved.behavior.power, "normal");
     let mut options = fresh.clone();
     options.rate_milli = 500;
-    options.visual.values = [25, -25, 50, 75, 100];
+    options.visual.values = [25, -25, 50, 75, 100, 0];
     options.behavior.fullscreen = "release".into();
     assert_eq!(PlaybackSettings::parse(&options.json()).unwrap(), options);
     options.behavior.power = "pause".into();
@@ -1292,7 +1292,7 @@ fn heal_config_assignments_recovers_poisoned_primary_duplicate() {
     stale.path = "C:\\Users\\test\\celestial-veil.mp4".into();
     stale.poster = "C:\\Users\\test\\celestial.png".into();
     stale.settings.behavior.auto_switch_mode = "theme".into();
-    stale.settings.visual.values = [-29, 58, 43, 0, 0];
+    stale.settings.visual.values = [-29, 58, 43, 0, 0, 0];
 
     let mut latest = OutputAssignment::default();
     latest.monitor = PRIMARY_TARGET.into();
@@ -1302,7 +1302,7 @@ fn heal_config_assignments_recovers_poisoned_primary_duplicate() {
     latest.fit = "fit".into();
     latest.settings.behavior.auto_switch_mode = "off".into();
     latest.settings.behavior.pause_apps = vec!["code.exe".into(), "obs64.exe".into()];
-    latest.settings.visual.values = [0, 0, -3, 0, 15];
+    latest.settings.visual.values = [0, 0, -3, 0, 15, 0];
 
     let mut config = Config {
         kind: "video".into(),

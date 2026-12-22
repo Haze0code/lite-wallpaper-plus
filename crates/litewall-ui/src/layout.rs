@@ -236,8 +236,8 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         put(271, Pane::Right, pad + 5.0 + tab_w, 14.0, tab_w, 26.0);
 
         if inspector_tab == INSPECTOR_TAB_ADJUST {
-            for index in 0..5 {
-                let row_y = 96.0 + index as f32 * 34.0;
+            for index in 0..6 {
+                let row_y = 96.0 + index as f32 * 30.0;
                 put(
                     130 + index,
                     Pane::Right,
@@ -255,7 +255,7 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                     26.0,
                 );
             }
-            put(135, Pane::Right, pad, 268.0, iw, 30.0);
+            put(136, Pane::Right, pad, 278.0, iw, 30.0);
 
             put(260, Pane::Right, pad, 354.0, iw, 28.0);
             put(262, Pane::Right, pad + iw - 54.0, 388.0, 54.0, 20.0);

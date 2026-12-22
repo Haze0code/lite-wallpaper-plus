@@ -30,7 +30,7 @@ fn main() {
     let copyright = std::env::var("LITEWALL_COPYRIGHT")
         .unwrap_or_else(|_| "Copyright (c) 2026 Hasib (HM-dev3)".into());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let (description, original) = ("Lite Wallpaper control app", "LiteWallpaper.exe");
+    let (description, original) = ("Lite Wallpaper", "LiteWallpaper.exe");
     let icon = root.join("assets/lite-wallpaper.ico");
     let manifest_file = root.join("assets/app.manifest");
     let rc = out.join("version.rc");

@@ -1127,7 +1127,107 @@ struct ShaderParams {
     mode: [f32; 4],
 }
 
+use crate::scene::SceneEffect;
+
+/// Constant buffer of the animated scene shader (register b1).
+#[repr(C)]
+struct SceneParams {
+    sway: [f32; 4],
+    noise_uv: [f32; 4],
+}
+
+struct SceneResources {
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    wrap: ID3D11SamplerState,
+    noise: ID3D11ShaderResourceView,
+    effect: Arc<SceneEffect>,
+}
+
+impl SceneResources {
+    fn new(device: &ID3D11Device, effect: &Arc<SceneEffect>) -> Result<Self> {
+        let mut ps = None;
+        hr(
+            unsafe { device.CreatePixelShader(shaders::PS_BGRA_SCENE, None, Some(&mut ps)) },
+            "scene pixel shader",
+        )?;
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<SceneParams>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut cb = None;
+        hr(
+            unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cb)) },
+            "scene constant buffer",
+        )?;
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
+            AddressV: D3D11_TEXTURE_ADDRESS_WRAP,
+            AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut wrap = None;
+        hr(
+            unsafe { device.CreateSamplerState(&samp_desc, Some(&mut wrap)) },
+            "scene sampler",
+        )?;
+        require(
+            effect.noise.len() >= effect.noise_width as usize * effect.noise_height as usize * 4,
+            "scene noise pixels",
+        )?;
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: effect.noise_width,
+            Height: effect.noise_height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: effect.noise.as_ptr().cast(),
+            SysMemPitch: effect.noise_width * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        hr(
+            unsafe { device.CreateTexture2D(&tex_desc, Some(&data), Some(&mut tex)) },
+            "scene noise texture",
+        )?;
+        let tex = tex.ok_or_else(|| Error::new("scene noise texture"))?;
+        let mut noise = None;
+        hr(
+            unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut noise)) },
+            "scene noise view",
+        )?;
+        Ok(Self {
+            ps: ps.ok_or_else(|| Error::new("scene pixel shader"))?,
+            cb: cb.ok_or_else(|| Error::new("scene constant buffer"))?,
+            wrap: wrap.ok_or_else(|| Error::new("scene sampler"))?,
+            noise: noise.ok_or_else(|| Error::new("scene noise view"))?,
+            effect: effect.clone(),
+        })
+    }
+}
+
 struct ShaderPipeline {
+    scene: Option<SceneResources>,
     vs: ID3D11VertexShader,
     layout: ID3D11InputLayout,
     vb: ID3D11Buffer,
@@ -1283,6 +1383,7 @@ impl ShaderPipeline {
             ps_bgra_sharp: None,
             ps_bgra_crossfade: None,
             last_params: None,
+            scene: None,
         })
     }
 
@@ -1536,6 +1637,10 @@ pub struct VideoPresenter {
     cached_array_tex: Option<ID3D11Texture2D>,
     cached_input_views: Vec<Option<ID3D11VideoProcessorInputView>>,
     flip_scratch: Vec<u8>,
+    /// Animated scene being shown, with its current time in seconds.
+    scene: Option<(Arc<SceneEffect>, f64)>,
+    /// Address of the scene image already held by the staging texture.
+    scene_image: usize,
     transition_prev_tex: Option<ID3D11Texture2D>,
     transition_prev_srv: Option<ID3D11ShaderResourceView>,
     transition_start_ticks: Option<i64>,
@@ -1618,6 +1723,8 @@ impl VideoPresenter {
             cached_array_tex: None,
             cached_input_views: Vec::new(),
             flip_scratch: Vec::new(),
+            scene: None,
+            scene_image: 0,
             transition_prev_tex: None,
             transition_prev_srv: None,
             transition_start_ticks: None,
@@ -3071,7 +3178,7 @@ impl VideoPresenter {
         }
         let prev_srv = self.transition_prev_srv.clone();
         let v = self.last_visual.values;
-        let ps = shader.resolve_ps(
+        let mut ps = shader.resolve_ps(
             &self.domain.device,
             is_nv12,
             v[4] != 0,
@@ -3089,7 +3196,45 @@ impl VideoPresenter {
         }];
         let stride = std::mem::size_of::<QuadVertex>() as u32;
         let offset = 0u32;
-        let bind_srvs = [Some(srv0.clone()), srv1.cloned(), prev_srv];
+        let mut srv1 = srv1.cloned();
+        if let (false, Some((effect, time))) = (is_nv12, self.scene.as_ref()) {
+            if !shader
+                .scene
+                .as_ref()
+                .is_some_and(|scene| Arc::ptr_eq(&scene.effect, effect))
+            {
+                shader.scene = Some(SceneResources::new(&self.domain.device, effect)?);
+            }
+            if let Some(scene) = shader.scene.as_ref() {
+                // Reduced on the CPU so float precision never degrades.
+                let angle = (time * f64::from(effect.speed)) % std::f64::consts::TAU;
+                let aspect = tex_w.max(1) as f32 / tex_h.max(1) as f32;
+                let params = SceneParams {
+                    sway: [
+                        angle as f32,
+                        effect.strength * 0.01 * (1.0 + self.last_visual.values[5] as f32 / 100.0),
+                        effect.friction[0],
+                        effect.friction[1],
+                    ],
+                    noise_uv: [aspect * effect.ratio * effect.scale, effect.scale, 0.0, 0.0],
+                };
+                unsafe {
+                    ctx.UpdateSubresource(
+                        &scene.cb,
+                        0,
+                        None,
+                        (&params as *const SceneParams).cast(),
+                        0,
+                        0,
+                    );
+                    ctx.PSSetConstantBuffers(1, Some(&[Some(scene.cb.clone())]));
+                    ctx.PSSetSamplers(1, Some(&[Some(scene.wrap.clone())]));
+                }
+                ps = scene.ps.clone();
+                srv1 = Some(scene.noise.clone());
+            }
+        }
+        let bind_srvs = [Some(srv0.clone()), srv1, prev_srv];
         unsafe {
             ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
             ctx.RSSetViewports(Some(&vp));
@@ -3119,9 +3264,35 @@ impl VideoPresenter {
         frame: u32,
     ) -> Result<ID3D11Query> {
         require(img_w > 0 && img_h > 0, "BGRA frame dimensions")?;
+        self.scene = None;
+        self.scene_image = 0;
         let use_shader = self.backend == PresentBackend::Shader;
         self.upload_bgra_staging(bgra, img_w, img_h, src_stride, use_shader)?;
         self.present_staging(img_w, img_h, frame, "BGRA to backbuffer")
+    }
+
+    /// Draws one frame of an animated scene; the image is uploaded only once.
+    pub fn render_scene(
+        &mut self,
+        effect: &Arc<SceneEffect>,
+        image: &Arc<Vec<u8>>,
+        img_w: u32,
+        img_h: u32,
+        time: f64,
+        frame: u32,
+    ) -> Result<ID3D11Query> {
+        let key = Arc::as_ptr(image) as usize;
+        if self.scene_image != key
+            || self.staging_tex.is_none()
+            || self.staging_size != (img_w, img_h)
+        {
+            require(img_w > 0 && img_h > 0, "scene dimensions")?;
+            let use_shader = self.backend == PresentBackend::Shader;
+            self.upload_bgra_staging(image, img_w, img_h, img_w as usize * 4, use_shader)?;
+            self.scene_image = key;
+        }
+        self.scene = Some((effect.clone(), time));
+        self.present_staging(img_w, img_h, frame, "scene to backbuffer")
     }
 
     pub fn reblit_staging(&mut self, frame: u32) -> Result<ID3D11Query> {

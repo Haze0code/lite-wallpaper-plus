@@ -995,11 +995,18 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 true,
                 false,
             );
-            let names = ["Brightness", "Contrast", "Saturation", "Hue", "Sharpness"];
+            let names = [
+                "Brightness",
+                "Contrast",
+                "Saturation",
+                "Hue",
+                "Sharpness",
+                "Effect",
+            ];
             for (index, name) in names.iter().enumerate() {
                 c.label(
                     name,
-                    Rect::new(pad, 99.0 + index as f32 * 34.0, 76.0, 20.0),
+                    Rect::new(pad, 99.0 + index as f32 * 30.0, 76.0, 20.0),
                     11.0,
                     TEXT2,
                     false,

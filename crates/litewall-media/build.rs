@@ -197,6 +197,30 @@ float4 PS_BGRA_CROSSFADE(PSIn input) : SV_TARGET {
     float3 prev_rgb = tex_prev.Sample(samp, input.uv).rgb;
     return float4(lerp(prev_rgb, next_rgb, saturate(extra.w)), 1.0);
 }
+
+cbuffer Scene : register(b1) {
+    float4 sway;  // angle [0,2pi), amplitude, friction_x, friction_y
+    float4 noise_uv; // scale_x, scale_y, 0, 0
+};
+Texture2D tex_noise : register(t1);
+SamplerState samp_wrap : register(s1);
+
+// Wallpaper Engine "foliage sway", UV mode.
+float4 PS_BGRA_SCENE(PSIn input) : SV_TARGET {
+    float3 next_rgb = float3(0.0, 0.0, 0.0);
+    float2 uv;
+    if (map_uv(input.uv, uv)) {
+        float3 noise = tex_noise.Sample(samp_wrap, float2(uv.x, -uv.y) * noise_uv.xy).rgb;
+        float time = sway.x + noise.b * 6.28318530718;
+        float offset = sin(time) * 0.498 + 0.5;
+        float rising = step(0.0, cos(time));
+        offset = saturate(lerp(1.0 - pow(abs(1.0 - offset), sway.z), pow(abs(offset), sway.w), rising));
+        float2 flow = (normalize(noise.rg + 1e-5) - 0.5) * 2.0;
+        next_rgb = apply_visual(tex_bgra.Sample(samp, uv + offset * sway.y * flow).rgb);
+    }
+    float3 prev_rgb = tex_prev.Sample(samp, input.uv).rgb;
+    return float4(lerp(prev_rgb, next_rgb, saturate(extra.w)), 1.0);
+}
 "#;
 
 fn compile_shader(entry: PCSTR, target: PCSTR) -> Vec<u8> {
@@ -251,7 +275,7 @@ fn format_bytes(name: &str, bytes: &[u8]) -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let entries: [(&str, PCSTR, PCSTR); 9] = [
+    let entries: [(&str, PCSTR, PCSTR); 10] = [
         ("VS_QUAD", s!("VS_QUAD"), s!("vs_4_0_level_9_1")),
         ("PS_NV12_FAST", s!("PS_NV12_FAST"), s!("ps_4_0")),
         ("PS_NV12_VISUAL", s!("PS_NV12_VISUAL"), s!("ps_4_0")),
@@ -261,6 +285,7 @@ fn main() {
         ("PS_BGRA_VISUAL", s!("PS_BGRA_VISUAL"), s!("ps_4_0_level_9_3")),
         ("PS_BGRA_SHARP", s!("PS_BGRA_SHARP"), s!("ps_4_0_level_9_3")),
         ("PS_BGRA_CROSSFADE", s!("PS_BGRA_CROSSFADE"), s!("ps_4_0_level_9_3")),
+        ("PS_BGRA_SCENE", s!("PS_BGRA_SCENE"), s!("ps_4_0")),
     ];
     let mut generated = String::from("// Auto-generated precompiled D3D11 bytecode.\n");
     for (name, entry, target) in entries {

@@ -98,13 +98,14 @@ impl Accessible {
                 {
                     name = stripped.to_string();
                 }
-                if (super::VISUAL_BRIGHTNESS..=super::VISUAL_SHARPNESS).contains(&widget.id) {
+                if (super::VISUAL_BRIGHTNESS..=super::VISUAL_EFFECT).contains(&widget.id) {
                     name = [
                         "Brightness",
                         "Contrast",
                         "Saturation",
                         "Hue / Color",
                         "Sharpness",
+                        "Scene effect strength",
                     ][(widget.id - super::VISUAL_BRIGHTNESS) as usize]
                         .into();
                 }

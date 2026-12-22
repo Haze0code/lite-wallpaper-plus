@@ -853,7 +853,7 @@ fn main() -> Result<()> {
         admit_all(&st_sess, &mut st_vec)?;
         sleep_pumping(Duration::from_millis(700));
         let mut vis_s = PlaybackSettings::default();
-        vis_s.visual.values = [20, 15, 25, 0, 15];
+        vis_s.visual.values = [20, 15, 25, 0, 15, 0];
         st_sess.settings(&vis_s, 1000);
         st_sess.set_fit(None, "center");
         sleep_pumping(Duration::from_millis(300));
