@@ -8,11 +8,13 @@ use litewall_core::json::Json;
 use litewall_core::library_logic::relink_library_entries;
 use litewall_core::adaptive::HardwareTier;
 use litewall_core::optimizer::{
-    optimizer_actions, optimizer_target, optimizer_target_for_tier, partial_copy_name,
-    stale_partial_copy, AssetEvidence,
+    auto_optimizes_on_apply, keeps_original, optimizer_actions, optimizer_target,
+    optimizer_target_for_tier, original_of_automatic_copy, partial_copy_name, stale_partial_copy,
+    unlink_prepared_copy, AssetEvidence, KEEP_ORIGINAL,
 };
 use litewall_core::output_selection::{
-    enrich_output_identity, merge_assignment, resolve_outputs, resolve_target, PRIMARY_TARGET,
+    edid_panel_key, enrich_output_identity, heal_config_assignments, merge_assignment,
+    resolve_outputs, resolve_target, PRIMARY_TARGET,
 };
 use litewall_core::output_topology::OutputMapping;
 use litewall_core::playlist::{Playlist, PlaylistCursor, Rng};
@@ -24,6 +26,75 @@ use litewall_core::speed::{speed_fraction, speed_from_fraction, SPEED_PRESETS};
 use litewall_core::status::{format_control_error, output_status};
 use std::cell::Cell;
 use std::time::{Duration, SystemTime};
+
+#[test]
+fn use_original_choice_survives_repeated_apply_and_relink() {
+    let mut original = Json::object();
+    original
+        .set("path", "clip.mp4")
+        .set("revision", "1")
+        .set("bytes", 10.0);
+    let mut entries = vec![original];
+    assert!(!keeps_original(&entries, "clip.mp4"));
+    entries[0].set(KEEP_ORIGINAL, true);
+    // Reading the choice must not consume it: issue #25 reverted on the second Apply.
+    assert!(keeps_original(&entries, "clip.mp4"));
+    assert!(keeps_original(&entries, "clip.mp4"));
+    assert!(!keeps_original(&entries, "other.mp4"));
+
+    let mut moved = Json::object();
+    moved
+        .set("path", "moved.mp4")
+        .set("revision", "1")
+        .set("bytes", 10.0);
+    let mut library = Json::Array(entries);
+    assert!(relink_library_entries(&mut library, "clip.mp4", &mut moved));
+    let mut entries = library.as_array().cloned().unwrap();
+    assert!(keeps_original(&entries, "moved.mp4"));
+    entries[0].set(KEEP_ORIGINAL, false);
+    assert!(!keeps_original(&entries, "moved.mp4"));
+}
+
+#[test]
+fn quality_presets_play_the_original_instead_of_a_1080p30_copy() {
+    for (preset, optimizes) in [
+        ("balanced", true),
+        ("efficiency", true),
+        ("quality", false),
+        ("always", false),
+    ] {
+        let mode = performance_preset(preset).unwrap().behavior.adaptive_mode;
+        assert_eq!(auto_optimizes_on_apply(&[], "clip.mp4", &mode), optimizes, "{preset}");
+    }
+
+    let mut original = Json::object();
+    original.set("path", "clip.mp4");
+    let mut copy = Json::object();
+    copy.set("path", "copy.mp4").set("original_path", "clip.mp4");
+    let mut entries = vec![copy, original];
+    assert_eq!(original_of_automatic_copy(&entries, "copy.mp4"), Some(1));
+    assert_eq!(original_of_automatic_copy(&entries, "clip.mp4"), None);
+    // "Use copy" is an explicit choice, so a quality preset must not undo it.
+    entries[1].set(KEEP_ORIGINAL, false);
+    assert_eq!(original_of_automatic_copy(&entries, "copy.mp4"), None);
+}
+
+#[test]
+fn removing_a_prepared_copy_unlinks_its_original() {
+    let mut other = Json::object();
+    other.set("path", "other.mp4").set("prepared_path", "keep.mp4");
+    let mut original = Json::object();
+    original
+        .set("path", "clip.mp4")
+        .set("prepared_path", "copy.mp4")
+        .set("prepared_revision", "7");
+    let mut entries = vec![other, original];
+    assert_eq!(unlink_prepared_copy(&mut entries, "clip.mp4"), Some(1));
+    assert_eq!(entries[1].str_field("prepared_path"), Some(""));
+    assert_eq!(entries[1].str_field("prepared_revision"), Some(""));
+    assert_eq!(entries[0].str_field("prepared_path"), Some("keep.mp4"));
+    assert_eq!(unlink_prepared_copy(&mut entries, "gone.mp4"), None);
+}
 
 #[test]
 fn playback_settings_validation_and_round_trip() {
@@ -1678,4 +1749,86 @@ fn adaptive_mode_roundtrips_syncs_validates_and_scales_optimizer_by_tier() {
         HardwareTier::Legacy,
     );
     assert_eq!((legacy_portrait.width, legacy_portrait.height), (720, 1280));
+}
+
+#[test]
+fn edid_panel_key_matches_hybrid_gpu_mux_switch_without_ambiguity() {
+    assert_eq!(
+        edid_panel_key(r"\\?\pci#ven_10de&dev_24a0:47185:5120:0"),
+        Some("47185:5120")
+    );
+    assert_eq!(
+        edid_panel_key(r"\\?\pci#ven_1002&dev_1681:47185:5120:0"),
+        Some("47185:5120")
+    );
+    assert_eq!(edid_panel_key(r"\\?\pci#ven_10de:0:0:0"), None);
+    assert_eq!(edid_panel_key(r"\\?\pci#ven_10de:47185:0:0"), None);
+
+    let igpu = OutputMapping {
+        monitor: r"\\?\display#tmx1400#igpu".into(),
+        stable_identity: r"\\?\pci#ven_1002&dev_1681:47185:5120:0".into(),
+        primary: true,
+        supported: true,
+        ..Default::default()
+    };
+    let mut cfg = Config::default();
+    let mut old_dgpu = OutputAssignment::default();
+    old_dgpu.monitor = r"\\?\display#tmx1400#dgpu".into();
+    old_dgpu.identity = r"\\?\pci#ven_10de&dev_24a0:47185:5120:0".into();
+    old_dgpu.path = "wall.mp4".into();
+    let mut dup_igpu = OutputAssignment::default();
+    dup_igpu.monitor = igpu.monitor.clone();
+    dup_igpu.identity = igpu.stable_identity.clone();
+    dup_igpu.path = "wall-new.mp4".into();
+    cfg.assignments = vec![old_dgpu.clone(), dup_igpu];
+
+    // Single matching EDID resolves the dGPU entry onto the active iGPU output and deduplicates.
+    assert_eq!(
+        resolve_target(
+            &old_dgpu.monitor,
+            &old_dgpu.identity,
+            std::slice::from_ref(&igpu),
+            false
+        ),
+        Some(&igpu)
+    );
+    assert!(heal_config_assignments(&mut cfg, std::slice::from_ref(&igpu)));
+    assert_eq!(cfg.assignments.len(), 1);
+    assert_eq!(cfg.assignments[0].path, "wall-new.mp4");
+
+    // Two identical monitors sharing the same EDID must NOT cross-match.
+    let second_same_edid = OutputMapping {
+        monitor: r"\\?\display#tmx1400#second".into(),
+        stable_identity: r"\\?\pci#ven_1002&dev_1681:47185:5120:1".into(),
+        primary: false,
+        supported: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_target(
+            &old_dgpu.monitor,
+            &old_dgpu.identity,
+            &[igpu.clone(), second_same_edid],
+            false
+        ),
+        None
+    );
+
+    // Zero EDID never falls back across adapters.
+    let zero_edid = OutputMapping {
+        monitor: r"\\?\display#generic#1".into(),
+        stable_identity: r"\\?\pci#ven_1002:0:0:0".into(),
+        primary: true,
+        supported: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_target(
+            r"\\?\display#generic#old",
+            r"\\?\pci#ven_10de:0:0:0",
+            &[zero_edid],
+            false
+        ),
+        None
+    );
 }

@@ -8,11 +8,14 @@ use crate::layout::{
 use crate::library::{Library, LIMIT};
 use crate::media_jobs;
 use crate::render::{self, Component, View};
-use crate::social_links::{SocialLinks, WallpaperSources, SUPPORT_LINK};
+use crate::social_links::{SocialLinks, WallpaperSources, SUPPORT_LINK, YOUTUBE_CHANNEL_LINK};
 use litewall_core::build;
 use litewall_core::config::{Command, Config, OutputAssignment};
 use litewall_core::json::Json;
-use litewall_core::optimizer::{optimizer_actions as compute_optimizer_actions, OptimizerActions};
+use litewall_core::optimizer::{
+    auto_optimizes_on_apply, optimizer_actions as compute_optimizer_actions,
+    original_of_automatic_copy, unlink_prepared_copy, OptimizerActions, KEEP_ORIGINAL,
+};
 use litewall_core::output_selection::{resolve_target, PRIMARY_TARGET};
 use litewall_core::output_topology::OutputMapping;
 use litewall_core::playlist::Playlist;
@@ -54,8 +57,8 @@ use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, 
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, SelectObject, BITMAPINFO,
-    BI_RGB, DIB_RGB_COLORS, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, SelectObject, UpdateWindow,
+    BITMAPINFO, BI_RGB, DIB_RGB_COLORS, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     PAINTSTRUCT,
 };
 use windows::Win32::System::DataExchange::{
@@ -97,6 +100,8 @@ const LAYOUT_MESSAGE: u32 = WM_APP + 44;
 const UPDATE_MESSAGE: u32 = WM_APP + 45;
 const TIMER_UPDATE_GLOW: usize = 4;
 const TIMER_DESKTOP_DEBOUNCE: usize = 5;
+const TIMER_WELCOME_COUNTDOWN: usize = 6;
+const WELCOME_LOCK_MS: u64 = 2000;
 
 const BROWSE: i32 = 100;
 const APPLY: i32 = 101;
@@ -517,7 +522,6 @@ struct App {
     pending_startup_target: Option<bool>,
     last_ui_refresh_poll: Option<Instant>,
     conversion_serial: u32,
-    skip_auto_optimize: bool,
     cancel: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     result: Arc<Mutex<Option<JobResult>>>,
@@ -581,6 +585,12 @@ struct App {
     update_modal_open: bool,
     update_modal_hover: i32,
     update_modal_pressed: i32,
+    welcome_modal_open: bool,
+    welcome_is_update: bool,
+    welcome_subscribed_at: Option<Instant>,
+    welcome_modal_hover: i32,
+    welcome_modal_pressed: i32,
+    capture_mode: bool,
     static_capture_glow: bool,
     minimized: bool,
     paint_retries: u8,
@@ -807,7 +817,7 @@ fn guid_string() -> String {
 }
 
 impl App {
-    fn create() -> Result<Box<Self>> {
+    fn create(capture_mode: bool) -> Result<Box<Self>> {
         let com = UiCom::new()?;
         let accessibility_state = Arc::new(accessibility::AccessibilityState::default());
         let directory = paths::data_directory()?;
@@ -862,7 +872,6 @@ impl App {
             pending_startup_target: None,
             last_ui_refresh_poll: None,
             conversion_serial: 0,
-            skip_auto_optimize: false,
             cancel: Arc::new(AtomicBool::new(false)),
             worker: None,
             result: Arc::new(Mutex::new(None)),
@@ -926,6 +935,12 @@ impl App {
             update_modal_open: false,
             update_modal_hover: 0,
             update_modal_pressed: 0,
+            welcome_modal_open: false,
+            welcome_is_update: false,
+            welcome_subscribed_at: None,
+            welcome_modal_hover: 0,
+            welcome_modal_pressed: 0,
+            capture_mode,
             static_capture_glow: false,
             minimized: false,
             paint_retries: 0,
@@ -1019,6 +1034,7 @@ impl App {
         self.initialized = true;
         self.sync_update_badge();
         self.spawn_update_check();
+        self.check_welcome_state();
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOW);
         }
@@ -1895,6 +1911,83 @@ impl App {
                 }
             }
         }
+    }
+
+    fn welcome_subscribed_elapsed_ms(&self) -> Option<u64> {
+        self.welcome_subscribed_at
+            .map(|t| t.elapsed().as_millis() as u64)
+    }
+
+    fn welcome_unlock_ready(&self) -> bool {
+        self.welcome_subscribed_elapsed_ms()
+            .is_some_and(|ms| ms >= WELCOME_LOCK_MS)
+    }
+
+    fn trigger_welcome_subscribe(&mut self) {
+        if self.welcome_subscribed_at.is_none() {
+            self.welcome_subscribed_at = Some(Instant::now());
+            if !self.window.0.is_null() {
+                unsafe {
+                    let _ = SetTimer(Some(self.window), TIMER_WELCOME_COUNTDOWN, 50, None);
+                }
+            }
+        }
+        self.repaint();
+        if !self.window.0.is_null() {
+            unsafe {
+                let _ = UpdateWindow(self.window);
+            }
+        }
+        self.open_external(YOUTUBE_CHANNEL_LINK.url);
+    }
+
+    fn check_welcome_state(&mut self) {
+        if self.capture_mode {
+            return;
+        }
+        let welcome_path = self.directory.join("welcome-state.json");
+        let doc = fileio::read_json(&welcome_path, fileio::MESSAGE_LIMIT).ok();
+        let last_seen_version = doc
+            .as_ref()
+            .map(|d| text(d, "last_seen_version", ""))
+            .unwrap_or_default();
+        let last_seen_commit = doc
+            .as_ref()
+            .map(|d| text(d, "last_seen_commit", ""))
+            .unwrap_or_default();
+        if litewall_core::updates::should_show_welcome_screen_for_build(
+            &last_seen_version,
+            &last_seen_commit,
+            build::VERSION,
+            build::COMMIT,
+        ) {
+            self.welcome_is_update = !last_seen_version.is_empty()
+                || self.directory.join("config.json").is_file()
+                || !self.library.entries.is_empty();
+            self.welcome_modal_open = true;
+            self.welcome_subscribed_at = None;
+            self.welcome_modal_hover = 0;
+            self.welcome_modal_pressed = 0;
+        }
+    }
+
+    fn dismiss_welcome_modal(&mut self) {
+        let mut state = Json::object();
+        state
+            .set("schema", 1)
+            .set("last_seen_version", build::VERSION)
+            .set("last_seen_commit", build::COMMIT);
+        let _ = fileio::write_json(&self.directory.join("welcome-state.json"), &state);
+        if !self.window.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(self.window), TIMER_WELCOME_COUNTDOWN);
+            }
+        }
+        self.welcome_modal_open = false;
+        self.welcome_subscribed_at = None;
+        self.welcome_modal_hover = 0;
+        self.welcome_modal_pressed = 0;
+        self.repaint();
     }
 
     fn spawn_update_check(&self) {
@@ -4662,6 +4755,21 @@ impl App {
                     );
                 }
             }
+            if self.welcome_modal_open {
+                let state = render::WelcomeModalState {
+                    version: build::VERSION,
+                    is_update: self.welcome_is_update,
+                    subscribed_elapsed_ms: self.welcome_subscribed_elapsed_ms(),
+                    hover_hit: self.welcome_modal_hover,
+                    pressed_hit: self.welcome_modal_pressed,
+                };
+                render::welcome_modal(
+                    &mut self.canvas,
+                    self.scene.width,
+                    self.scene.height,
+                    &state,
+                );
+            }
             let ended = self.canvas.end();
             if ended {
                 self.paint_retries = 0;
@@ -4821,7 +4929,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         None
     };
     let mut message = MSG::default();
-    let mut app = App::create()?;
+    let mut app = App::create(capture_mode)?;
     if let Some(index) = args.iter().position(|value| value == "--capture") {
         let path = args
             .get(index + 1)
@@ -5001,6 +5109,7 @@ impl App {
                 self.hovered = 0;
                 self.hovered_item = -1;
                 self.update_modal_hover = 0;
+                self.welcome_modal_hover = 0;
                 self.repaint();
                 LRESULT(0)
             }
@@ -5062,6 +5171,7 @@ impl App {
             WM_CAPTURECHANGED => {
                 self.pressed = 0;
                 self.drag_pane = 0;
+                self.welcome_modal_pressed = 0;
                 if self.tb_pending
                     || self.sm_pending
                     || self.radial_pending
@@ -5089,7 +5199,10 @@ impl App {
                 }
             }
             WM_CHAR => {
-                if !self.recording_radial_trigger {
+                if !self.recording_radial_trigger
+                    && !self.welcome_modal_open
+                    && !self.update_modal_open
+                {
                     self.character(w.0 as u16);
                 }
                 LRESULT(0)
@@ -5111,6 +5224,9 @@ impl App {
                         self.stop_radial_recording(true);
                     }
                 } else if self.initialized {
+                    if self.welcome_modal_open && self.welcome_unlock_ready() {
+                        self.dismiss_welcome_modal();
+                    }
                     self.job("status", false);
                 }
                 LRESULT(0)
@@ -5137,11 +5253,21 @@ impl App {
                     }
                 } else if w.0 == TIMER_DESKTOP_DEBOUNCE {
                     self.flush_desktop_debounce();
+                } else if w.0 == TIMER_WELCOME_COUNTDOWN {
+                    if !self.welcome_modal_open {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_WELCOME_COUNTDOWN);
+                        }
+                    } else if self.welcome_unlock_ready() {
+                        self.dismiss_welcome_modal();
+                    } else {
+                        self.repaint();
+                    }
                 } else if w.0 == TIMER_UPDATE_GLOW {
                     let window_visible = unsafe {
                         !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
                     };
-                    if window_visible && !self.update_modal_open {
+                    if window_visible && !self.update_modal_open && !self.welcome_modal_open {
                         if let Some(widget) = self.controls.get(&UPDATE_BUTTON) {
                             if widget.visible {
                                 let s = self.dpi as f32 / 96.0;
@@ -5227,6 +5353,7 @@ impl App {
                     let _ = KillTimer(Some(hwnd), 3);
                     let _ = KillTimer(Some(hwnd), TIMER_UPDATE_GLOW);
                     let _ = KillTimer(Some(hwnd), TIMER_DESKTOP_DEBOUNCE);
+                    let _ = KillTimer(Some(hwnd), TIMER_WELCOME_COUNTDOWN);
                 }
                 if self.live_pending {
                     self.live_pending = false;
@@ -5684,6 +5811,15 @@ impl App {
                             }
                         }
                         self.job("settings", false);
+                        if self.settings.behavior.adaptive_mode == "quality" {
+                            if let Some(original) =
+                                original_of_automatic_copy(&self.library.entries, &self.path)
+                            {
+                                if self.library.fresh(&self.library.entries[original]) {
+                                    self.select_library(original, self.running);
+                                }
+                            }
+                        }
                     }
                 }
                 FULLSCREEN_COMBO | FOCUS_COMBO | COVERED_COMBO | POWER_COMBO => {
@@ -5914,6 +6050,41 @@ impl App {
     }
 
     fn pointer(&mut self, message: u32, x: f32, y: f32) {
+        if self.welcome_modal_open {
+            if self.welcome_unlock_ready() {
+                self.dismiss_welcome_modal();
+                return;
+            }
+            let hit = render::welcome_modal_hit(x, y, self.scene.width, self.scene.height);
+            if message == WM_MOUSEMOVE {
+                let hover = if hit == 1 { 1 } else { 0 };
+                if self.welcome_modal_hover != hover {
+                    self.welcome_modal_hover = hover;
+                    self.repaint();
+                }
+            } else if message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK {
+                if hit == 1 {
+                    self.welcome_modal_pressed = 1;
+                    unsafe {
+                        SetCapture(self.window);
+                    }
+                } else {
+                    self.welcome_modal_pressed = 0;
+                }
+                self.repaint();
+            } else if message == WM_LBUTTONUP {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let pressed = std::mem::take(&mut self.welcome_modal_pressed);
+                if pressed == 1 && hit == 1 {
+                    self.trigger_welcome_subscribe();
+                } else {
+                    self.repaint();
+                }
+            }
+            return;
+        }
         if self.update_modal_open {
             let hit = render::update_modal_hit(x, y, self.scene.width, self.scene.height);
             if message == WM_MOUSEMOVE {
@@ -5936,7 +6107,10 @@ impl App {
                 if pressed != 0 && pressed == hit {
                     if pressed == 1 {
                         if let Some(info) = self.available_update.clone() {
-                            self.open_external(&info.url);
+                            self.open_external(&litewall_core::updates::release_page_url(
+                                &info.url,
+                                &info.version,
+                            ));
                         }
                     }
                     self.update_modal_open = false;
@@ -6159,6 +6333,12 @@ impl App {
     }
 
     fn key(&mut self, key: u32) {
+        if self.welcome_modal_open {
+            if self.welcome_unlock_ready() {
+                self.dismiss_welcome_modal();
+            }
+            return;
+        }
         if self.update_modal_open {
             if key == VK_ESCAPE.0 as u32 {
                 self.update_modal_open = false;
@@ -6167,7 +6347,10 @@ impl App {
                 self.repaint();
             } else if key == VK_RETURN.0 as u32 {
                 if let Some(info) = self.available_update.clone() {
-                    self.open_external(&info.url);
+                    self.open_external(&litewall_core::updates::release_page_url(
+                                &info.url,
+                                &info.version,
+                            ));
                 }
                 self.update_modal_open = false;
                 self.update_modal_hover = 0;
@@ -6417,7 +6600,7 @@ impl App {
     }
 
     fn wheel(&mut self, w: WPARAM, l: LPARAM) {
-        if self.update_modal_open {
+        if self.welcome_modal_open || self.update_modal_open {
             return;
         }
         let mut point = POINT {
@@ -7670,8 +7853,10 @@ impl App {
                 optimizer.play_prepared.then_some(optimizer.prepared)
             };
             if let Some(target) = target.filter(|index| *index >= 0) {
-                if id == PLAY_ORIGINAL {
-                    self.skip_auto_optimize = true;
+                // Remember the choice with the wallpaper so every later Apply honors it.
+                if let Ok(original) = usize::try_from(optimizer.original) {
+                    self.library.entries[original].set(KEEP_ORIGINAL, id == PLAY_ORIGINAL);
+                    let _ = self.library.save();
                 }
                 self.select_library(target as usize, true);
             }
@@ -7682,21 +7867,30 @@ impl App {
                 return true;
             }
             let index = optimizer.original as usize;
+            let original = text(&self.library.entries[index], "path", "");
             let copy = text(&self.library.entries[index], "prepared_path", "");
             let prepared_root = std::fs::canonicalize(self.directory.join("Prepared")).ok();
             let target = std::fs::canonicalize(&copy).ok();
             if let (Some(prepared), Some(target)) = (prepared_root, target) {
                 if target.parent() == Some(prepared.as_path()) {
-                    let _ = std::fs::remove_file(&target);
+                    if let Err(error) = std::fs::remove_file(&target) {
+                        self.set(
+                            OPTIMIZATION_INFO,
+                            &format!("Prepared copy could not be removed: {error}"),
+                        );
+                        return true;
+                    }
                     if let Some(entry) = self.library.find(&copy) {
                         self.library.remove(entry);
                     }
-                    if let Some(index) = self.library.find(&self.path) {
-                        self.library.entries[index].set("prepared_path", "");
-                        self.library.entries[index].set("prepared_revision", "");
-                        let _ = self.library.save();
-                    }
+                    let restored = unlink_prepared_copy(&mut self.library.entries, &original);
+                    let _ = self.library.save();
                     self.refresh_library();
+                    if self.path == copy {
+                        if let Some(index) = restored {
+                            self.select_library(index, false);
+                        }
+                    }
                     self.set(
                         OPTIMIZATION_INFO,
                         "Prepared copy removed. Original file and library entry retained.",
@@ -7907,6 +8101,12 @@ impl App {
     }
 
     fn handle_drop_files(&mut self, hdrop: HDROP) {
+        if self.welcome_modal_open {
+            unsafe {
+                DragFinish(hdrop);
+            }
+            return;
+        }
         let supported = |candidate: &Path| {
             let ext = candidate
                 .extension()
@@ -8154,14 +8354,14 @@ impl App {
         if map {
             self.mapping_dirty = false;
         }
-        let skip_auto_optimize = if matches!(action, "apply" | "apply-playlist") {
-            std::mem::take(&mut self.skip_auto_optimize)
-        } else {
-            false
-        };
         let is_already_prepared = !text(&self.preview, "original_path", "").is_empty();
-        let auto_optimize =
-            matches!(action, "apply" | "apply-playlist") && !skip_auto_optimize && !is_already_prepared;
+        let auto_optimize = matches!(action, "apply" | "apply-playlist")
+            && auto_optimizes_on_apply(
+                &self.library.entries,
+                &self.path,
+                &self.settings.behavior.adaptive_mode,
+            )
+            && !is_already_prepared;
         let (existing_prepared_path, existing_prepared_poster) = if auto_optimize {
             let prepared_path = text(&self.preview, "prepared_path", "");
             let prepared_rev = text(&self.preview, "prepared_revision", "");
@@ -8487,6 +8687,7 @@ impl App {
                 let revision = text(&result.preview, "revision", "");
                 self.library.entries[entry].set("prepared_path", copy);
                 self.library.entries[entry].set("prepared_revision", revision);
+                self.library.entries[entry].set(KEEP_ORIGINAL, false);
                 let _ = self.library.save();
             }
             self.path = text(&result.preview, "path", "");
@@ -9845,6 +10046,15 @@ impl App {
                 && std::env::var_os("LITEWALLPAPER_CAPTURE_UPDATE_MODAL").is_some()
             {
                 self.update_modal_open = true;
+            }
+        }
+        if let Some(mode) = std::env::var_os("LITEWALLPAPER_CAPTURE_WELCOME_MODAL") {
+            self.welcome_modal_open = true;
+            self.welcome_is_update = true;
+            if mode == "countdown" {
+                self.welcome_subscribed_at = Some(Instant::now() - Duration::from_millis(900));
+            } else {
+                self.welcome_subscribed_at = None;
             }
         }
         self.place();
