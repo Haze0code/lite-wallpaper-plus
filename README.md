@@ -48,12 +48,14 @@
 
 This repository is a fork of [HM-dev3/lite-wallpaper](https://github.com/HM-dev3/lite-wallpaper) by **Hasib (`@HM-dev3`)**, who wrote Lite Wallpaper. If you like it, please star and support the original project. Everything below this section is the original README, and its downloads and badges point to the original releases, which **do not** include these changes: build from source to get them.
 
-Changes made on top of v3.0.3:
+Changes made on top of the original, currently merged up to v3.0.4:
 
 - **Animated scenes:** a still image with a `<image>.lwfx` sidecar file is rendered with a sway effect at 30 FPS, using a precompiled shader. The effect reimplements the UV mode of Wallpaper Engine's *foliage sway*.
 - **Scene import tool:** `cargo run --release -p litewall-media --example import_scene -- <workshop item folder> <output folder>`. It only handles scenes made of one image with that single effect, and needs Wallpaper Engine installed (the sidecar points to its `noise.png`). Only import content you are allowed to use.
 - **Effect slider:** a sixth picture setting sets the strength of the motion (`-100` still, `0` original, `200` tripled).
 - **Fix:** animations (GIFs and scenes) no longer freeze after two frames; observed and checked in the `scene_preview` test window.
+- **Movable performance monitors:** they can be dragged anywhere on the screen, or docked next to the clock.
+- **No welcome screen:** the YouTube subscribe screen shown after each install or update in v3.0.4 is disabled. The author's channel is [@Hasib_on](https://www.youtube.com/@Hasib_on).
 - **Names:** the processes show as *Lite Wallpaper* and *Lite Wallpaper (moteur)* in Task Manager.
 
 Tested on Windows 11 only. The Linux port is unchanged apart from a one-line update for the new setting, and has not been built or tested.

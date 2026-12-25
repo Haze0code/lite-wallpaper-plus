@@ -1034,7 +1034,6 @@ impl App {
         self.initialized = true;
         self.sync_update_badge();
         self.spawn_update_check();
-        self.check_welcome_state();
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOW);
         }
@@ -1941,6 +1940,9 @@ impl App {
         self.open_external(YOUTUBE_CHANNEL_LINK.url);
     }
 
+    // Not called in this fork: the welcome screen is disabled. The code is kept
+    // so that merging upstream stays simple.
+    #[allow(dead_code)]
     fn check_welcome_state(&mut self) {
         if self.capture_mode {
             return;
