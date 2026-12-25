@@ -820,6 +820,13 @@ impl Controller {
         if self.shutdown {
             return;
         }
+        if let Some(spot) = self.taskbar_hud.take_dropped_position() {
+            self.taskbar_hud_settings.free_spot = Some(spot);
+            let _ = fileio::write_json(
+                &self.directory.join("taskbar-hud.json"),
+                &self.taskbar_hud_settings.json(),
+            );
+        }
         let ctx = self.hud_context();
         let effective = self.effective_hud_settings();
         self.taskbar_hud.sync_with_telemetry(
@@ -3857,7 +3864,9 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "taskbar-hud-config" => {
-                let next = TaskbarHudSettings::parse(&command.payload)?;
+                let mut next = TaskbarHudSettings::parse(&command.payload)?;
+                // Only dragging changes the position; the studio may hold an old one.
+                next.free_spot = self.taskbar_hud_settings.free_spot;
                 let _ = fileio::write_json(&self.directory.join("taskbar-hud.json"), &next.json());
                 self.taskbar_hud_settings = next;
                 self.sync_taskbar_hud(true);

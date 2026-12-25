@@ -265,6 +265,8 @@ const CMB_HUD_SSD_UNIT: i32 = 493;
 const BTN_HUD_RATE_BASE: i32 = 494;
 const CHK_HUD_COMPACT: i32 = 497;
 const CHK_HUD_AVOID_WIDGETS: i32 = 498;
+const CHK_HUD_NEAR_CLOCK: i32 = 499;
+const CHK_HUD_FREE: i32 = 560;
 const CHK_WGT_ENABLED: i32 = 500;
 const BTN_WGT_LOCK_ALL: i32 = 501;
 const LBL_WGT_STATUS: i32 = 502;
@@ -1280,6 +1282,8 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "2s Eco", BTN_HUD_RATE_BASE + 2),
         (Kind::Button, "[ ] Compact layout", CHK_HUD_COMPACT),
         (Kind::Button, "[ ] Offset for Widgets", CHK_HUD_AVOID_WIDGETS),
+        (Kind::Button, "[ ] Dock by the clock", CHK_HUD_NEAR_CLOCK),
+        (Kind::Button, "[ ] Move freely (drag)", CHK_HUD_FREE),
         (Kind::Button, "[x] Enable Start Menu", CHK_SM_ENABLED),
         (Kind::Button, "Reset", BTN_SM_RESTORE),
         (Kind::Label, "Default Windows Start Menu", LBL_SM_STATUS),
@@ -1674,6 +1678,8 @@ impl App {
             (BTN_HUD_RATE_BASE + 2, "Eco 2 second refresh interval"),
             (CHK_HUD_COMPACT, "Use compact single-line metric layout"),
             (CHK_HUD_AVOID_WIDGETS, "Shift HUD right to leave space for Windows Widgets"),
+            (CHK_HUD_NEAR_CLOCK, "Show the taskbar stats on the right, next to the clock"),
+            (CHK_HUD_FREE, "Drag the stats anywhere on screen with the mouse"),
             (CHK_SM_ENABLED, "Enable custom Windows 11 Start Menu"),
             (BTN_SM_RESTORE, "Reset Start Menu to default"),
             (BTN_SM_STYLE_BASE, "Clear Start Menu surface"),
@@ -2824,7 +2830,7 @@ impl App {
                 widget.enabled = available && hud_on;
             }
         }
-        for id in [CHK_HUD_COMPACT, CHK_HUD_AVOID_WIDGETS] {
+        for id in [CHK_HUD_COMPACT, CHK_HUD_AVOID_WIDGETS, CHK_HUD_NEAR_CLOCK, CHK_HUD_FREE] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && hud_on;
             }
@@ -3437,6 +3443,8 @@ impl App {
             (CHK_HUD_SSD, hud.show_ssd, "SSD / Disk"),
             (CHK_HUD_COMPACT, hud.compact, "Compact layout"),
             (CHK_HUD_AVOID_WIDGETS, hud.avoid_widgets, "Offset for Widgets"),
+            (CHK_HUD_NEAR_CLOCK, hud.near_clock, "Dock by the clock"),
+            (CHK_HUD_FREE, hud.free_position, "Move freely (drag)"),
         ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.text = check_text(checked, label);
@@ -6897,6 +6905,8 @@ impl App {
                 | CHK_HUD_SSD
                 | CHK_HUD_COMPACT
                 | CHK_HUD_AVOID_WIDGETS
+                | CHK_HUD_NEAR_CLOCK
+                | CHK_HUD_FREE
         ) {
             match id {
                 CHK_HUD_CPU => self.taskbar_hud.show_cpu = !self.taskbar_hud.show_cpu,
@@ -6907,6 +6917,12 @@ impl App {
                 CHK_HUD_COMPACT => self.taskbar_hud.compact = !self.taskbar_hud.compact,
                 CHK_HUD_AVOID_WIDGETS => {
                     self.taskbar_hud.avoid_widgets = !self.taskbar_hud.avoid_widgets;
+                }
+                CHK_HUD_NEAR_CLOCK => {
+                    self.taskbar_hud.near_clock = !self.taskbar_hud.near_clock;
+                }
+                CHK_HUD_FREE => {
+                    self.taskbar_hud.free_position = !self.taskbar_hud.free_position;
                 }
                 _ => {}
             }
@@ -10071,6 +10087,8 @@ mod wiring_tests {
             BTN_HUD_RATE_BASE + 2,
             CHK_HUD_COMPACT,
             CHK_HUD_AVOID_WIDGETS,
+            CHK_HUD_NEAR_CLOCK,
+            CHK_HUD_FREE,
             CHK_SM_ENABLED,
             BTN_SM_RESTORE,
             BTN_SM_STYLE_BASE,

@@ -465,7 +465,7 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 );
             }
 
-            // Card 3: Refresh & layout (358..476)
+            // Card 3: Refresh & layout (358..508)
             let rate_w = (card_iw - 12.0) / 3.0;
             for index in 0..3 {
                 put(
@@ -486,7 +486,16 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 card_half,
                 28.0,
             );
-            scene.center_height = 476.0;
+            put(499, Pane::Center, pad + 12.0, 456.0, card_half, 28.0);
+            put(
+                560,
+                Pane::Center,
+                pad + 12.0 + card_half + 10.0,
+                456.0,
+                card_half,
+                28.0,
+            );
+            scene.center_height = 508.0;
         } else {
             // Card 1: Taskbar enable + reset + live status (48..126)
             put(400, Pane::Center, pad + 12.0, 78.0, iw - 122.0, 26.0);

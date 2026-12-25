@@ -54,6 +54,12 @@ pub struct TaskbarHudSettings {
     pub refresh_ms: u16,
     pub compact: bool,
     pub avoid_widgets: bool,
+    /// Keep the monitors next to the clock instead of the left side.
+    pub near_clock: bool,
+    /// The monitors can be dragged anywhere on screen.
+    pub free_position: bool,
+    /// Screen position (physical pixels) once dragged.
+    pub free_spot: Option<(i32, i32)>,
 }
 
 impl Default for TaskbarHudSettings {
@@ -73,6 +79,9 @@ impl Default for TaskbarHudSettings {
             refresh_ms: 2000,
             compact: false,
             avoid_widgets: false,
+            near_clock: false,
+            free_position: false,
+            free_spot: None,
         }
     }
 }
@@ -127,7 +136,12 @@ impl TaskbarHudSettings {
             .set("ssd_unit", self.ssd_unit.clone())
             .set("refresh_ms", f64::from(self.refresh_ms))
             .set("compact", self.compact)
-            .set("avoid_widgets", self.avoid_widgets);
+            .set("avoid_widgets", self.avoid_widgets)
+            .set("near_clock", self.near_clock)
+            .set("free_position", self.free_position);
+        if let Some((x, y)) = self.free_spot {
+            value.set("free_x", f64::from(x)).set("free_y", f64::from(y));
+        }
         value
     }
 
@@ -144,6 +158,14 @@ impl TaskbarHudSettings {
         parse_bool(value, "show_ssd", &mut out.show_ssd)?;
         parse_bool(value, "compact", &mut out.compact)?;
         parse_bool(value, "avoid_widgets", &mut out.avoid_widgets)?;
+        parse_bool(value, "near_clock", &mut out.near_clock)?;
+        parse_bool(value, "free_position", &mut out.free_position)?;
+        if let (Some(x), Some(y)) = (value.num_field("free_x"), value.num_field("free_y")) {
+            let range = -100_000.0..=100_000.0;
+            if range.contains(&x) && range.contains(&y) {
+                out.free_spot = Some((x as i32, y as i32));
+            }
+        }
 
         if let Some(s) = value.str_field("cpu_unit") {
             out.cpu_unit = normalize_unit(s, CPU_UNITS, "pct");
@@ -538,6 +560,9 @@ mod tests {
         s.refresh_ms = 500;
         s.compact = true;
         s.avoid_widgets = true;
+        s.near_clock = true;
+        s.free_position = true;
+        s.free_spot = Some((-1900, 12));
         let round = TaskbarHudSettings::parse(&s.json()).unwrap();
         assert_eq!(round, s);
 

@@ -39,7 +39,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MonitorFromPoint, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -49,12 +49,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow, GW_HWNDPREV, HWND_TOPMOST,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NCHITTEST,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_TRANSPARENT, WS_POPUP, GetWindowLongPtrW, GWL_EXSTYLE, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use windows_numerics::{Matrix3x2, Vector2};
 
 const HTTRANSPARENT: isize = -1;
 const HUD_WINDOW_CLASS: &str = "LiteWallTaskbarHud";
+const HTCAPTION: isize = 2;
+
+/// Set by the window procedure while the user drags the monitors.
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+static DROPPED_AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudTaskbarContext {
@@ -672,6 +680,7 @@ pub struct TaskbarHudController {
     cached_light_theme: bool,
     cached_search_mode: u32,
     last_shell_probe: Option<Instant>,
+    free_mode: bool,
 }
 
 impl Default for TaskbarHudController {
@@ -698,6 +707,7 @@ impl TaskbarHudController {
             cached_light_theme: false,
             cached_search_mode: 3,
             last_shell_probe: None,
+            free_mode: false,
         }
     }
 
@@ -746,6 +756,11 @@ impl TaskbarHudController {
             Some(prev) => prev + interval,
             None => Instant::now(),
         })
+    }
+
+    /// Where the user dropped the monitors since the last call, if they did.
+    pub fn take_dropped_position(&mut self) -> Option<(i32, i32)> {
+        DROPPED_AT.lock().ok()?.take()
     }
 
     pub fn restore(&mut self) {
@@ -802,6 +817,15 @@ impl TaskbarHudController {
             return;
         }
         self.last_enabled = settings.enabled;
+        if DRAGGING.load(Ordering::Relaxed) {
+            return;
+        }
+        let free = settings.free_position;
+        if free != self.free_mode {
+            // The window style differs between the two modes: start over.
+            self.windows.clear();
+            self.free_mode = free;
+        }
 
         let need_sample = force_poll
             || self.last_sample_at.is_none_or(|prev| {
@@ -816,7 +840,21 @@ impl TaskbarHudController {
 
         let cells = build_hud_cells(settings, &self.last_sample);
         self.last_cells = cells.clone();
-        let active_style = if ctx.taskbar_enabled {
+        // Away from the taskbar the text needs its own backdrop.
+        let free_ctx;
+        let ctx = if free {
+            free_ctx = HudTaskbarContext {
+                opacity: 80,
+                corner_radius: 10,
+                ..ctx.clone()
+            };
+            &free_ctx
+        } else {
+            ctx
+        };
+        let active_style = if free {
+            "islands"
+        } else if ctx.taskbar_enabled {
             ctx.effective_style.as_str()
         } else {
             "normal"
@@ -854,7 +892,12 @@ impl TaskbarHudController {
             let auto_hidden = taskbar_is_auto_hidden(bar.monitor, &bar.rect);
             let is_fs = monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid);
 
-            if !is_horizontal || auto_hidden || is_fs {
+            let unusable = if free {
+                !bar.is_primary
+            } else {
+                !is_horizontal || auto_hidden
+            };
+            if unusable || is_fs {
                 if let Some(win) = self.windows.get_mut(&key) {
                     if win.visible && !win.hwnd.0.is_null() {
                         unsafe {
@@ -899,12 +942,23 @@ impl TaskbarHudController {
             };
             let hud_h_dip = (bar_h_dip - pad_top_dip - pad_bottom_dip).max(24.0);
 
-            let tray_left_win32_dip = if left_aligned {
+            let tray_left_win32_dip = if left_aligned || settings.near_clock {
                 read_tray_notify_left_dip(bar.hwnd, bar.rect.left, scale)
             } else {
                 None
             };
-            let Some(placement) = solve_hud_placement(
+            let solved = if free {
+                let (w_dip, col_widths) =
+                    compute_hud_layout(&mut self.canvas, &cells, active_style, settings.compact);
+                Some(HudPlacement {
+                    x_dip: 0.0,
+                    w_dip,
+                    visible_cell_count: cells.len(),
+                    col_widths,
+                    tight: false,
+                })
+            } else {
+                solve_hud_placement(
                 key,
                 bar.is_primary,
                 bar_w_dip,
@@ -912,12 +966,15 @@ impl TaskbarHudController {
                 ctx,
                 settings.avoid_widgets,
                 left_aligned,
+                settings.near_clock,
                 search_mode,
                 settings.compact,
                 tray_left_win32_dip,
                 &normal_col_widths,
                 &tight_col_widths,
-            ) else {
+                )
+            };
+            let Some(placement) = solved else {
                 if let Some(win) = self.windows.get_mut(&key) {
                     if win.visible && !win.hwnd.0.is_null() {
                         unsafe {
@@ -930,10 +987,18 @@ impl TaskbarHudController {
                 }
                 continue;
             };
-            let hud_x_px = bar.rect.left + (placement.x_dip * scale).round() as i32;
+            let mut hud_x_px = bar.rect.left + (placement.x_dip * scale).round() as i32;
             let hud_w_px = (placement.w_dip * scale).round() as i32;
-            let hud_y_px = bar.rect.top + (pad_top_dip * scale).round() as i32;
-            let hud_h_px = (hud_h_dip * scale).round().max(24.0) as i32;
+            let mut hud_y_px = bar.rect.top + (pad_top_dip * scale).round() as i32;
+            let mut hud_h_px = (hud_h_dip * scale).round().max(24.0) as i32;
+            if free {
+                hud_h_px = (42.0 * scale).round() as i32;
+                // A spot on a screen that is gone falls back to the default corner.
+                (hud_x_px, hud_y_px) = settings
+                    .free_spot
+                    .filter(|&(x, y)| is_on_screen(x + hud_w_px / 2, y + hud_h_px / 2))
+                    .unwrap_or((bar.rect.right - hud_w_px - 12, bar.rect.top - hud_h_px - 6));
+            }
             let target_rect = RECT {
                 left: hud_x_px,
                 top: hud_y_px,
@@ -973,14 +1038,14 @@ impl TaskbarHudController {
             };
 
             let entry = self.windows.entry(key).or_insert_with(|| HudMonitorWindow {
-                hwnd: create_hud_window().unwrap_or_default(),
+                hwnd: create_hud_window(free).unwrap_or_default(),
                 dib: None,
                 visible: false,
                 last_rect: None,
                 last_sig: None,
             });
             if entry.hwnd.0.is_null() {
-                entry.hwnd = create_hud_window().unwrap_or_default();
+                entry.hwnd = create_hud_window(free).unwrap_or_default();
                 if entry.hwnd.0.is_null() {
                     continue;
                 }
@@ -1148,7 +1213,6 @@ fn total_hud_width(style: &str, compact: bool, tight: bool, col_widths: &[f32]) 
     inner_pad * 2.0 + prism_stripe + cols_sum + gaps
 }
 
-#[cfg(test)]
 fn compute_hud_layout(
     canvas: &mut PremulHudCanvas,
     cells: &[HudMetricCell],
@@ -1224,6 +1288,7 @@ fn solve_hud_placement(
     ctx: &HudTaskbarContext,
     avoid_widgets: bool,
     left_aligned: bool,
+    near_clock: bool,
     search_mode: u32,
     compact: bool,
     tray_left_win32_dip: Option<f32>,
@@ -1234,7 +1299,7 @@ fn solve_hud_placement(
     let gap_to_cluster = if has_shell { 10.0 } else { 8.0 };
     let live = match_live_bar_bounds(&ctx.bar_bounds, bar_hwnd, bar_w_dip);
 
-    if !left_aligned {
+    if !left_aligned && !near_clock {
         let base_left_dip = match style {
             "islands" | "shelf" => 12.0,
             "pill" => f32::from(ctx.margin_x.clamp(12, 120)) + 16.0,
@@ -1303,7 +1368,7 @@ fn solve_hud_placement(
         return None;
     }
 
-    // Left-aligned taskbar (Windows 10 or Win11 TaskbarAl=0): dock right next to the system tray / clock.
+    // Dock right next to the system tray / clock: left-aligned taskbar, or on request.
     let safe_right = if let Some(b) = live.filter(|b| b.tray_left_dip > 1.0) {
         b.tray_left_dip - gap_to_cluster
     } else if let Some(tw) = tray_left_win32_dip {
@@ -1320,7 +1385,12 @@ fn solve_hud_placement(
             2 => 228.0,
             _ => 112.0,
         };
-        48.0 + search_w + 48.0 + 320.0
+        let cluster_w = 48.0 + search_w + 48.0 + 320.0;
+        if !left_aligned {
+            (bar_w_dip + cluster_w) * 0.5 + gap_to_cluster
+        } else {
+            cluster_w
+        }
     };
     let avail = (safe_right - safe_left).max(0.0);
     let (k, w, cols, tight) =
@@ -1610,7 +1680,17 @@ fn is_bar_above_hud(bar_hwnd: HWND, hud_hwnd: HWND) -> bool {
     false
 }
 
-fn create_hud_window() -> Option<HWND> {
+fn is_on_screen(x: i32, y: i32) -> bool {
+    !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
+/// A free window takes the mouse so it can be dragged; a docked one lets it through.
+fn create_hud_window(free: bool) -> Option<HWND> {
+    let click_through = if free {
+        Default::default()
+    } else {
+        WS_EX_TRANSPARENT
+    };
     let cls = to_wide(HUD_WINDOW_CLASS);
     let module = unsafe { GetModuleHandleW(None) }.ok()?;
     let wc = WNDCLASSEXW {
@@ -1629,7 +1709,7 @@ fn create_hud_window() -> Option<HWND> {
         CreateWindowExW(
             WS_EX_LAYERED
                 | WS_EX_TOPMOST
-                | WS_EX_TRANSPARENT
+                | click_through
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE,
             PCWSTR(cls.as_ptr()),
@@ -1656,7 +1736,24 @@ unsafe extern "system" fn hud_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCHITTEST {
-        return LRESULT(HTTRANSPARENT);
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        return LRESULT(if style & WS_EX_TRANSPARENT.0 == 0 {
+            HTCAPTION
+        } else {
+            HTTRANSPARENT
+        });
+    }
+    if msg == WM_ENTERSIZEMOVE {
+        DRAGGING.store(true, Ordering::Relaxed);
+    }
+    if msg == WM_EXITSIZEMOVE {
+        DRAGGING.store(false, Ordering::Relaxed);
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            if let Ok(mut dropped) = DROPPED_AT.lock() {
+                *dropped = Some((rect.left, rect.top));
+            }
+        }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -1742,6 +1839,7 @@ mod tests {
             &ctx,
             false,
             false,
+            false,
             2,
             false,
             None,
@@ -1774,7 +1872,7 @@ mod tests {
             ..HudTaskbarContext::default()
         };
         let p = solve_hud_placement(
-            1, true, 1920.0, "shelf", &ctx, false, false, 2, false, None, &normal, &tight,
+            1, true, 1920.0, "shelf", &ctx, false, false, false, 2, false, None, &normal, &tight,
         )
         .expect("all 5 cells fit on 1920p");
         assert_eq!(p.visible_cell_count, 5);
@@ -1809,11 +1907,11 @@ mod tests {
             ..HudTaskbarContext::default()
         };
         let primary = solve_hud_placement(
-            1, true, 1920.0, "shelf", &ctx, true, false, 2, false, None, &normal, &tight,
+            1, true, 1920.0, "shelf", &ctx, true, false, false, 2, false, None, &normal, &tight,
         )
         .unwrap();
         let secondary = solve_hud_placement(
-            2, false, 1080.0, "shelf", &ctx, true, false, 2, false, None, &normal, &tight,
+            2, false, 1080.0, "shelf", &ctx, true, false, false, 2, false, None, &normal, &tight,
         )
         .unwrap();
         assert!(primary.x_dip >= 170.0);
@@ -1831,7 +1929,7 @@ mod tests {
             ..HudTaskbarContext::default()
         };
         let p = solve_hud_placement(
-            99, false, 1080.0, "shelf", &ctx, false, false, 2, false, None, &normal, &tight,
+            99, false, 1080.0, "shelf", &ctx, false, false, false, 2, false, None, &normal, &tight,
         )
         .expect("trimmed HUD fits safely without TAP");
         assert!(p.x_dip + p.w_dip <= 170.0);
@@ -1861,6 +1959,7 @@ mod tests {
             &right_pocket_ctx,
             false,
             false,
+            false,
             2,
             false,
             None,
@@ -1885,7 +1984,7 @@ mod tests {
             ..HudTaskbarContext::default()
         };
         assert!(solve_hud_placement(
-            1, true, 1080.0, "shelf", &full_ctx, false, false, 2, false, None, &normal, &tight,
+            1, true, 1080.0, "shelf", &full_ctx, false, false, false, 2, false, None, &normal, &tight,
         )
         .is_none());
     }
@@ -1917,16 +2016,29 @@ mod tests {
             ..HudTaskbarContext::default()
         };
         let p1 = solve_hud_placement(
-            1, true, 1920.0, "clear", &ctx, false, true, 2, false, None, &normal, &tight,
+            1, true, 1920.0, "clear", &ctx, false, true, false, 2, false, None, &normal, &tight,
         )
         .unwrap();
         assert!(p1.x_dip >= 548.0);
         assert!(p1.x_dip + p1.w_dip <= 1672.0);
         let p2 = solve_hud_placement(
-            2, false, 1280.0, "clear", &ctx, false, true, 2, false, None, &normal, &tight,
+            2, false, 1280.0, "clear", &ctx, false, true, false, 2, false, None, &normal, &tight,
         )
         .unwrap();
         assert!(p2.x_dip >= 528.0);
         assert!(p2.x_dip + p2.w_dip <= 1152.0);
+    }
+
+    #[test]
+    fn near_clock_docks_right_of_a_centred_taskbar() {
+        let (normal, tight) = fixture_widths();
+        let ctx = HudTaskbarContext::default();
+        let p = solve_hud_placement(
+            1, true, 1920.0, "shelf", &ctx, false, false, true, 1, false, Some(1700.0), &normal,
+            &tight,
+        )
+        .expect("room between the centred icons and the clock");
+        assert!(p.x_dip > 960.0);
+        assert!(p.x_dip + p.w_dip <= 1690.0);
     }
 }

@@ -1402,7 +1402,7 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 "METRICS & UNITS",
                 Rect::new(pad + 12.0, 144.0, card_iw, 12.0),
             );
-            sunlit_card_r(c, Rect::new(0.0, 358.0, card_w, 118.0), "", 14.0);
+            sunlit_card_r(c, Rect::new(0.0, 358.0, card_w, 150.0), "", 14.0);
             eyebrow(
                 c,
                 "REFRESH & LAYOUT",
